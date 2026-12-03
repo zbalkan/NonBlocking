@@ -4,6 +4,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Reflection;
 using System.Threading;
 using Xunit;
 
@@ -11,6 +12,237 @@ namespace NonBlockingTests
 {
     public class EnumerationTests
     {
+        private const BindingFlags Any = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+
+        [Fact]
+        public static void EnumerationSkipsKeyRemovedAfterCopy()
+        {
+            var d = new NonBlocking.ConcurrentDictionary<int, object>();
+            var removedValue = new object();
+            var retainedValue = new object();
+            d[0] = removedValue;
+            d[1] = retainedValue;
+            d[2] = null;
+
+            // Capture the original table without visiting any of its keys.
+            using var enumerator = d.GetEnumerator();
+            object oldTable = FindField(d.GetType(), "_table").GetValue(d);
+            ResizeAndCopy(d, oldTable);
+            Assert.True(d.TryRemove(0, out object removed));
+            Assert.Same(removedValue, removed);
+            Assert.False(d.ContainsKey(0));
+
+            var seen = new Dictionary<int, object>();
+            while (enumerator.MoveNext())
+            {
+                var pair = enumerator.Current;
+                Assert.NotEqual(0, pair.Key);
+                seen.Add(pair.Key, pair.Value);
+            }
+
+            Assert.Equal(2, seen.Count);
+            Assert.Same(retainedValue, seen[1]);
+            Assert.Null(seen[2]);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public static void EnumerationSkipsRetiredReferenceSlot(bool resize)
+            => CheckRetiredSlot("a", "b", resize);
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public static void EnumerationSkipsRetiredBoxedSlot(bool resize)
+            => CheckRetiredSlot(("a", 1), ("b", 2), resize);
+
+        // Model the state after a delayed same-hash writer claimed the cleared key field
+        // of a retired slot. B already exists in another slot, so following the retired
+        // slot as a forwarding entry would enumerate B twice.
+        private static void CheckRetiredSlot<TKey>(TKey a, TKey b, bool resize)
+        {
+            var d = new NonBlocking.ConcurrentDictionary<TKey, object>(new CollisionComparer<TKey>());
+            var valueA = new object();
+            var valueB = new object();
+
+            // Keep the actual asynchronous sweeper from racing the constructed state.
+            FindField(d.GetType(), "_sweepRequests").SetValue(d, 1);
+            d[a] = valueA;
+            d[b] = valueB;
+            object table = FindField(d.GetType(), "_table").GetValue(d);
+            var entries = (Array)FindField(table.GetType(), "_entries").GetValue(table);
+            Assert.Null(FindField(table.GetType(), "_newTable").GetValue(table));
+
+            int indexA = -1;
+            object storedB = null;
+            for (int i = 0; i < entries.Length; i++)
+            {
+                object entry = entries.GetValue(i);
+                Type type = entry.GetType();
+                object value = type.GetField("value", Any).GetValue(entry);
+                if (ReferenceEquals(value, valueA))
+                {
+                    indexA = i;
+                }
+                else if (ReferenceEquals(value, valueB))
+                {
+                    storedB = type.GetField("key", Any).GetValue(entry);
+                }
+            }
+
+            Assert.True(indexA >= 0);
+            Assert.NotNull(storedB);
+            Assert.True(d.TryRemove(a, out _));
+
+            object retired = entries.GetValue(indexA);
+            Type entryType = retired.GetType();
+            entryType.GetField("value", Any).SetValue(retired, FindField(table.GetType(), "TOMBPRIME").GetValue(null));
+            entryType.GetField("hash", Any).SetValue(retired, FindField(table.GetType(), "SPECIAL_HASH_BITS").GetValue(null));
+            entryType.GetField("key", Any).SetValue(retired, storedB);
+            entries.SetValue(retired, indexA);
+            FindField(table.GetType(), "_copyDone").SetValue(table, 1);
+
+            using var enumerator = d.GetEnumerator();
+            if (resize)
+            {
+                ResizeAndCopy(d, table);
+            }
+
+            Assert.True(enumerator.MoveNext());
+            Assert.Equal(b, enumerator.Current.Key);
+            Assert.Same(valueB, enumerator.Current.Value);
+            Assert.False(enumerator.MoveNext());
+        }
+
+        [Fact]
+        public static void EnumerationPreservesReferenceKeyValueAssociationDuringSweeping()
+            => CheckAssociationDuringSweeping("a", "b");
+
+        [Fact]
+        public static void EnumerationPreservesBoxedKeyValueAssociationDuringSweeping()
+            => CheckAssociationDuringSweeping(("a", 1), ("b", 2));
+
+        private static void CheckAssociationDuringSweeping<TKey>(TKey a, TKey b)
+        {
+            var d = new NonBlocking.ConcurrentDictionary<TKey, object>(new CollisionComparer<TKey>());
+            var valueA = new object();
+            var valueB = new object();
+            d[a] = valueA;
+            d[b] = valueB;
+
+            using var stop = new CancellationTokenSource();
+            using var start = new ManualResetEventSlim();
+            var writers = new[]
+            {
+                new Thread(() => Churn(a, valueA)),
+                new Thread(() => Churn(b, valueB)),
+            };
+
+            foreach (var writer in writers)
+            {
+                writer.Start();
+            }
+
+            int pairs = 0;
+            int enumerations = 0;
+            start.Set();
+            try
+            {
+                var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(2);
+                do
+                {
+                    foreach (var pair in d)
+                    {
+                        if (EqualityComparer<TKey>.Default.Equals(pair.Key, a))
+                        {
+                            Assert.Same(valueA, pair.Value);
+                        }
+                        else
+                        {
+                            Assert.Equal(b, pair.Key);
+                            Assert.Same(valueB, pair.Value);
+                        }
+
+                        pairs++;
+                    }
+
+                    // Encourage actual sweeping rather than relying on allocation pressure.
+                    if (++enumerations % 32 == 0)
+                    {
+                        GC.Collect();
+                    }
+                }
+                while (DateTime.UtcNow < deadline);
+            }
+            finally
+            {
+                stop.Cancel();
+                foreach (var writer in writers)
+                {
+                    writer.Join();
+                }
+            }
+
+            Assert.True(pairs > 0, "no live pairs were observed");
+
+            void Churn(TKey key, object value)
+            {
+                start.Wait();
+                while (!stop.IsCancellationRequested)
+                {
+                    d.TryRemove(key, out _);
+                    d.TryAdd(key, value);
+                }
+            }
+        }
+
+        private sealed class CollisionComparer<TKey> : IEqualityComparer<TKey>
+        {
+            public bool Equals(TKey x, TKey y) => EqualityComparer<TKey>.Default.Equals(x, y);
+
+            public int GetHashCode(TKey obj) => 1;
+        }
+
+        // Use the real resize/copy algorithm, without depending on the load-factor heuristic
+        // or scheduling of assisting writers. This follows the reflection approach used by
+        // SweptSlotTests for otherwise timing-dependent states.
+        private static void ResizeAndCopy<TKey>(NonBlocking.ConcurrentDictionary<TKey, object> d, object table)
+        {
+            FindMethod(table.GetType(), "Resize").Invoke(table, new object[] { false });
+            FindMethod(table.GetType(), "HelpCopy").Invoke(table, new object[] { true });
+            Assert.NotNull(FindField(table.GetType(), "_newTable").GetValue(table));
+            Assert.NotSame(table, FindField(d.GetType(), "_table").GetValue(d));
+        }
+
+        private static FieldInfo FindField(Type type, string name)
+        {
+            for (; type != null; type = type.BaseType)
+            {
+                FieldInfo field = type.GetField(name, Any | BindingFlags.DeclaredOnly);
+                if (field != null)
+                {
+                    return field;
+                }
+            }
+
+            throw new MissingFieldException(name);
+        }
+
+        private static MethodInfo FindMethod(Type type, string name)
+        {
+            for (; type != null; type = type.BaseType)
+            {
+                MethodInfo method = type.GetMethod(name, Any | BindingFlags.DeclaredOnly);
+                if (method != null)
+                {
+                    return method;
+                }
+            }
+
+            throw new MissingMethodException(name);
+        }
+
         // Enumeration reads slots directly and resolves through a lookup only the slots that are
         // being copied or swept. A key whose slot was already copied to a newer table must still
         // be found there, so writers keep the table resizing while the enumerator runs: every
