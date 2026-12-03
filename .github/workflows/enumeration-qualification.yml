@@ -1,0 +1,42 @@
+name: Enumeration qualification
+on:
+  push:
+    branches: [test/enumeration-correctness-ci]
+permissions:
+  contents: read
+jobs:
+  regression:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        configuration: [Debug, Release]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            10.0.x
+            11.0.x
+      - name: Test full suite
+        run: dotnet test test/NonBlockingTests/NonBlockingTests.csproj -c ${{ matrix.configuration }} --logger "console;verbosity=normal"
+  reproduce:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            10.0.x
+            11.0.x
+      - name: Verify the deterministic test fails on the original code
+        shell: bash
+        run: |
+          git show 95c2e2a44c159175c60b13d780a85e5e826a4aea:src/NonBlocking/ConcurrentDictionary/DictionaryImpl.SnapshotImpl.cs > src/NonBlocking/ConcurrentDictionary/DictionaryImpl.SnapshotImpl.cs
+          dotnet test test/NonBlockingTests/NonBlockingTests.csproj -c Release -f net10.0 --filter FullyQualifiedName~EnumerationSkipsKeyRemovedAfterCopy --logger "trx;LogFileName=baseline.trx" --results-directory "$RUNNER_TEMP/baseline" && exit 1
+          python -c "import os, xml.etree.ElementTree as ET; root=ET.parse(os.path.join(os.environ['RUNNER_TEMP'],'baseline','baseline.trx')).getroot(); results=[x for x in root.iter() if x.tag.endswith('}UnitTestResult')]; assert len(results)==1 and results[0].get('outcome')=='Failed', [(x.get('testName'),x.get('outcome')) for x in results]"
