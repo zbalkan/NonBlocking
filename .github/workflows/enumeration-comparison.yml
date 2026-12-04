@@ -1,0 +1,43 @@
+name: Enumeration comparison
+on:
+  push:
+    branches: [bench/enumeration-comparison]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Benchmark pinned revisions on the same runner
+        shell: bash
+        env:
+          BASELINE: '582bf0da2dcac8b0caaad69b54c707f040c2d95c'
+          CANDIDATE: '44daf015d9011c057a380305639cbb06acf553ab'
+        run: |
+          mkdir -p "$RUNNER_TEMP/enumeration-results"
+          dotnet --info > "$RUNNER_TEMP/enumeration-results/dotnet-info.txt"
+          for variant in main candidate; do
+            if [ "$variant" = main ]; then revision="$BASELINE"; else revision="$CANDIDATE"; fi
+            directory="$RUNNER_TEMP/enumeration-$variant"
+            results="$RUNNER_TEMP/enumeration-results/$variant"
+            mkdir -p "$results"
+            git worktree add --detach "$directory" "$revision"
+            cp -R EnumerationBenchmarks "$directory/"
+            git -C "$directory" rev-parse HEAD > "$results/revision.txt"
+            (cd "$directory" && dotnet run -c Release --project EnumerationBenchmarks/EnumerationBenchmarks.csproj) | tee "$results/console.log"
+            cp -R "$directory/BenchmarkDotNet.Artifacts" "$results/"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: enumeration-comparison
+          path: ${{ runner.temp }}/enumeration-results
+          if-no-files-found: error
