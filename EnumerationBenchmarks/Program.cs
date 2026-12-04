@@ -6,11 +6,12 @@ using BenchmarkDotNet.Attributes;
 using BenchmarkDotNet.Running;
 using System.Globalization;
 
+CultureInfo.DefaultThreadCurrentCulture = CultureInfo.InvariantCulture;
+CultureInfo.DefaultThreadCurrentUICulture = CultureInfo.InvariantCulture;
 var summary = BenchmarkRunner.Run<EnumerationBenchmarks>();
 return summary.Reports.Length == 12 && summary.Reports.All(report => report.Success) ? 0 : 1;
 
 [MemoryDiagnoser]
-[SimpleJob(launchCount: 1, warmupCount: 3, iterationCount: 8)]
 public class EnumerationBenchmarks
 {
     [Params(1_000, 100_000)]

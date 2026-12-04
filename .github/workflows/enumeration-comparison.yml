@@ -7,34 +7,76 @@ permissions:
   contents: read
 jobs:
   compare:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      BASELINE: '582bf0da2dcac8b0caaad69b54c707f040c2d95c'
+      CANDIDATE: '44daf015d9011c057a380305639cbb06acf553ab'
+      SDK_VERSION: '10.0.404'
+      RUNTIME_VERSION: '10.0.15'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_NOLOGO: '1'
+      DOTNET_ROLL_FORWARD: LatestPatch
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '10.0.x'
-      - name: Benchmark pinned revisions on the same runner
+          dotnet-version: '10.0.404'
+      - name: Prepare both pinned revisions
         shell: bash
-        env:
-          BASELINE: '582bf0da2dcac8b0caaad69b54c707f040c2d95c'
-          CANDIDATE: '44daf015d9011c057a380305639cbb06acf553ab'
         run: |
-          mkdir -p "$RUNNER_TEMP/enumeration-results"
-          dotnet --info > "$RUNNER_TEMP/enumeration-results/dotnet-info.txt"
+          set -euo pipefail
+          root="$RUNNER_TEMP/enumeration-results"
+          mkdir -p "$root"
           for variant in main candidate; do
             if [ "$variant" = main ]; then revision="$BASELINE"; else revision="$CANDIDATE"; fi
             directory="$RUNNER_TEMP/enumeration-$variant"
-            results="$RUNNER_TEMP/enumeration-results/$variant"
-            mkdir -p "$results"
             git worktree add --detach "$directory" "$revision"
             cp -R EnumerationBenchmarks "$directory/"
-            git -C "$directory" rev-parse HEAD > "$results/revision.txt"
-            (cd "$directory" && dotnet run -c Release --project EnumerationBenchmarks/EnumerationBenchmarks.csproj) | tee "$results/console.log"
-            cp -R "$directory/BenchmarkDotNet.Artifacts" "$results/"
+            printf '{"sdk":{"version":"%s","rollForward":"disable"}}\n' "$SDK_VERSION" > "$directory/global.json"
+            git -C "$directory" rev-parse HEAD > "$root/$variant-revision.txt"
+            (
+              cd "$directory"
+              test "$(dotnet --version)" = "$SDK_VERSION"
+              dotnet --info > "$root/$variant-dotnet-info.txt"
+              test "$(dotnet --list-runtimes | awk '$1 == "Microsoft.NETCore.App" && $2 ~ /^10[.]0[.]/ {print $2}' | sort -V | tail -1)" = "$RUNTIME_VERSION"
+              dotnet restore EnumerationBenchmarks/EnumerationBenchmarks.csproj
+              dotnet build -c Release --no-restore EnumerationBenchmarks/EnumerationBenchmarks.csproj
+            )
           done
+          { uname -a; lscpu; free -h; printf 'Runner image: %s %s\n' "${ImageOS:-unknown}" "${ImageVersion:-unknown}"; } > "$root/environment.txt"
+      - name: Execute counterbalanced ABBA comparison
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/enumeration-results"
+          for run in A1 B1 B2 A2; do
+            case "$run" in A*) variant=main ;; B*) variant=candidate ;; esac
+            directory="$RUNNER_TEMP/enumeration-$variant"
+            results="$root/$run"
+            mkdir -p "$results"
+            cp "$root/$variant-revision.txt" "$results/revision.txt"
+            { date -u; uptime; lscpu; } > "$results/environment.txt"
+            (
+              cd "$directory"
+              rm -rf BenchmarkDotNet.Artifacts
+              dotnet EnumerationBenchmarks/bin/Release/net10.0/EnumerationBenchmarks.dll
+            ) | tee "$results/console.log"
+            cp -R "$directory/BenchmarkDotNet.Artifacts" "$results/"
+            test "$(grep -c "^// Runtime=.NET $RUNTIME_VERSION " "$results/console.log")" -ge 12
+            if grep '^// Runtime=' "$results/console.log" | grep -v "^// Runtime=.NET $RUNTIME_VERSION "; then
+              echo "Unexpected benchmark runtime" >&2
+              exit 1
+            fi
+          done
+      - name: Compare measurements and report quality
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 EnumerationBenchmarks/compare.py "$RUNNER_TEMP/enumeration-results" | tee "$RUNNER_TEMP/enumeration-results/comparison.md"
+          cat "$RUNNER_TEMP/enumeration-results/comparison.md" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
