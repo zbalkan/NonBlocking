@@ -82,12 +82,10 @@ namespace NonBlocking
                     if (nextV is Prime)
                     {
                         // For inline integer keys, distinguish an unwritten zero key from a
-                        // real zero key. For reference storage, a retired slot is not a
-                        // forwarding entry, even if a delayed writer has claimed its key.
+                        // real zero key. Reference and boxed keys use the normal lookup path.
                         if (nextV == TOMBPRIME &&
-                            (typeof(TKeyStore).IsValueType
-                                ? nextEntry.hash != _table.hash(_curKey)
-                                : _table._newTable == null || nextEntry.hash == SPECIAL_HASH_BITS))
+                            typeof(TKeyStore).IsValueType &&
+                            nextEntry.hash != _table.hash(_curKey))
                         {
                             continue;
                         }
