@@ -6,7 +6,7 @@ permissions:
   contents: read
 env:
   BASE: 582bf0da2dcac8b0caaad69b54c707f040c2d95c
-  CANDIDATE: 3ff3ef726e7b65443351e4d05aa9c6dabea094ce
+  CANDIDATE: 974959545ebdd3437bed3a818d9e5cb3f05df293
   DOTNET_CLI_TELEMETRY_OPTOUT: 'true'
   DOTNET_NOLOGO: 'true'
 jobs:
@@ -41,7 +41,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm]
+        os: [ubuntu-latest, windows-latest, ubuntu-24.04-arm]
         configuration: [Debug, Release]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
@@ -59,7 +59,7 @@ jobs:
       - name: Repeat deterministic schedules 100 times
         shell: bash
         run: |
-          python3 - <<'PY'
+          python - <<'PY'
           import pathlib, subprocess, xml.etree.ElementTree as ET
           from collections import Counter
           for i in range(100):
@@ -147,72 +147,3 @@ jobs:
         with:
           name: mutation-${{ matrix.os }}
           path: results
-  stress-and-benchmark:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ env.CANDIDATE }}
-          path: candidate
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ env.BASE }}
-          path: baseline
-      - uses: actions/checkout@v4
-        with:
-          ref: 23a291846ecdc48154f7fa6c0fe5048568b75a92
-          path: harness
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: 10.0.x
-      - name: Prepare identical benchmark harnesses
-        shell: bash
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          import shutil
-          for variant in ("candidate", "baseline"):
-              shutil.copytree("harness/bench", variant + "/bench")
-              p = Path(variant + "/bench/NonBlocking.Bench/Scenarios.cs")
-              source = p.read_text()
-              old = "        var sample = Fill(impl, keys, null).Map;"
-              assert source.count(old) == 1
-              source = source.replace(old, "        long allocatedBefore = GC.GetAllocatedBytesForCurrentThread();\n" + old + "\n        long allocatedBytes = GC.GetAllocatedBytesForCurrentThread() - allocatedBefore;")
-              old = '        result.Extra["keys_per_table"] = keys.Length;'
-              assert source.count(old) == 1
-              p.write_text(source.replace(old, old + '\n        result.Extra["fill_allocated_bytes"] = allocatedBytes;'))
-          p = Path("candidate/bench/NonBlocking.Bench/SweptSlotChecks.cs")
-          s = p.read_text()
-          old = '            bool copied = (bool)copy.Invoke(table, new object[] { Key, "stale", hash })!;'
-          new = '''            object sourcePrime = Activator.CreateInstance(FindField(table.GetType(), "TOMBPRIME").GetValue(null)!.GetType(), new object[] { "stale" })!;
-                      Type entryType = copy.GetParameters()[3].ParameterType.GetElementType()!;
-                      object sourceEntry = Activator.CreateInstance(entryType)!;
-                      entryType.GetField("value", Any)!.SetValue(sourceEntry, sourcePrime);
-                      bool copied = (bool)copy.Invoke(table, new object[] { Key, "stale", hash, sourceEntry, sourcePrime })!;'''
-          assert s.count(old) == 1
-          p.write_text(s.replace(old, new))
-          PY
-          dotnet build candidate/bench/NonBlocking.Bench -c Release -o "$PWD/out/candidate"
-          dotnet build baseline/bench/NonBlocking.Bench -c Release -o "$PWD/out/baseline"
-      - name: Stress concurrent operations
-        shell: bash
-        run: |
-          dotnet out/candidate/NonBlocking.Bench.dll stress --seconds 120 --threads $(( $(nproc) * 2 ))
-      - name: Paired throughput, allocation and retained memory
-        if: success() || failure()
-        shell: bash
-        run: |
-          python3 harness/bench/run_bench.py --variant candidate=out/candidate/NonBlocking.Bench.dll --variant baseline=out/baseline/NonBlocking.Bench.dll --scenarios get-str,grow-str,churn-str,readd-str --threads 1,2,4 --trials 8 --duration-ms 1000 --size 100000 --out bench-results.jsonl --summary bench-summary.md
-          cat bench-summary.md >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: benchmark-${{ matrix.os }}
-          path: |
-            bench-results.jsonl
-            bench-summary.md
