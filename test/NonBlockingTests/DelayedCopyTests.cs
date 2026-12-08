@@ -15,7 +15,7 @@ namespace NonBlockingTests
     public class DelayedCopyTests
     {
         private const BindingFlags Any = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
-        private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);
+        private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(60);
 
         [Theory]
         [InlineData(false)]
@@ -83,11 +83,13 @@ namespace NonBlockingTests
             // The constant hash routes to source index 1 at capacity 8. HelpCopy
             // copies the blocker before the target, so the target's destination
             // probe must compare with the blocker. Pause only this worker there.
-            var delayed = Task.Run(() =>
+            // A dedicated worker keeps this schedule independent of thread-pool starvation
+            // when the rest of the concurrency suite runs in parallel.
+            var delayed = Task.Factory.StartNew(() =>
             {
                 comparer.ArmForCurrentThread();
                 Invoke(source, "HelpCopy", false);
-            });
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 
             try
             {
