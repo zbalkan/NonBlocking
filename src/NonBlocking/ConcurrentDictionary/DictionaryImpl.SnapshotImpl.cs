@@ -45,21 +45,8 @@ namespace NonBlocking
                 {
                     ref var nextEntry = ref entries[_idx++];
 
-                    TKeyStore nextKstore;
-                    object nextV;
-                    if (typeof(TKeyStore).IsValueType)
-                    {
-                        // Inline integer keys are never swept. Read the value first so that
-                        // an insertion cannot pair a live value with an unwritten zero key.
-                        nextV = Volatile.Read(ref nextEntry.value);
-                        if (nextV == null || nextV == TOMBSTONE)
-                        {
-                            continue;
-                        }
-
-                        nextKstore = nextEntry.key;
-                    }
-                    else
+                    TKeyStore nextKstore = default;
+                    if (!typeof(TKeyStore).IsValueType)
                     {
                         // Sweeping retires the value before clearing a reference or boxed key.
                         // A delayed writer can claim that cleared key field, but cannot make
@@ -71,25 +58,37 @@ namespace NonBlocking
                         }
 
                         nextKstore = Unsafe.As<object, TKeyStore>(ref key);
-                        nextV = Volatile.Read(ref nextEntry.value);
-                        if (nextV == null || nextV == TOMBSTONE)
-                        {
-                            continue;
-                        }
+                    }
+
+                    object nextV = Volatile.Read(ref nextEntry.value);
+                    if (nextV == null || nextV == TOMBSTONE)
+                    {
+                        continue;
+                    }
+
+                    if (typeof(TKeyStore).IsValueType)
+                    {
+                        // Inline integer keys are never swept. Read the value first so that
+                        // an insertion cannot pair a live value with an unwritten zero key.
+                        nextKstore = nextEntry.key;
                     }
 
                     _curKey = _table.keyFromEntry(nextKstore);
                     if (nextV is Prime)
                     {
-                        // For inline integer keys, distinguish an unwritten zero key from a
-                        // real zero key. Reference and boxed keys use the normal lookup path.
+                        // A copy writes TOMBPRIME over a slot with no value, which can be a slot an
+                        // insert has claimed by its hash but not yet given a key. Its key then reads
+                        // as the empty key: 0 for integer keys, which the lookup below would resolve
+                        // to a real key 0 stored elsewhere. The hash is written before the key, so a
+                        // key that does not match the slot's hash was never written to this slot.
                         if (nextV == TOMBPRIME &&
-                            typeof(TKeyStore).IsValueType &&
+                            typeof(TKeyStore).IsValueType &&   // only int/long/nint stores read an unwritten key as a valid key
                             nextEntry.hash != _table.hash(_curKey))
                         {
                             continue;
                         }
 
+                        // Resolve forwarding entries through the lookup; the key may have been removed.
                         nextV = _table.TryGetValue(_curKey);
                         if (nextV == null)
                         {

@@ -12,12 +12,10 @@ namespace NonBlockingTests
 {
     public class EnumerationTests
     {
-        private const BindingFlags Any = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
-
         [Fact]
         public static void EnumerationSkipsKeyRemovedAfterCopy()
         {
-            var d = new NonBlocking.ConcurrentDictionary<int, object>();
+            var d = new NonBlocking.ConcurrentDictionary<int, object>(1, 4);
             var removedValue = new object();
             var retainedValue = new object();
             d[0] = removedValue;
@@ -26,8 +24,16 @@ namespace NonBlockingTests
 
             // Capture the original table without visiting any of its keys.
             using var enumerator = d.GetEnumerator();
-            object oldTable = FindField(d.GetType(), "_table").GetValue(d);
-            ResizeAndCopy(d, oldTable);
+            var tableField = d.GetType().GetField("_table", BindingFlags.Instance | BindingFlags.NonPublic);
+            var oldTable = tableField.GetValue(d);
+            for (int i = 3; i < 128; i++)
+            {
+                d[i] = new object();
+            }
+
+            // A new enumerator completes any resize in progress.
+            using var current = d.GetEnumerator();
+            Assert.NotSame(oldTable, tableField.GetValue(d));
             Assert.True(d.TryRemove(0, out object removed));
             Assert.Same(removedValue, removed);
             Assert.False(d.ContainsKey(0));
@@ -40,9 +46,13 @@ namespace NonBlockingTests
                 seen.Add(pair.Key, pair.Value);
             }
 
-            Assert.Equal(2, seen.Count);
+            // The original enumerator may see additional keys inserted before the copy.
             Assert.Same(retainedValue, seen[1]);
             Assert.Null(seen[2]);
+            foreach (var pair in seen)
+            {
+                Assert.Same(d[pair.Key], pair.Value);
+            }
         }
 
         [Fact]
@@ -132,45 +142,6 @@ namespace NonBlockingTests
             public bool Equals(TKey x, TKey y) => EqualityComparer<TKey>.Default.Equals(x, y);
 
             public int GetHashCode(TKey obj) => 1;
-        }
-
-        // Use the real resize/copy algorithm, without depending on the load-factor heuristic
-        // or scheduling of assisting writers. This follows the reflection approach used by
-        // SweptSlotTests for otherwise timing-dependent states.
-        private static void ResizeAndCopy<TKey>(NonBlocking.ConcurrentDictionary<TKey, object> d, object table)
-        {
-            FindMethod(table.GetType(), "Resize").Invoke(table, new object[] { false });
-            FindMethod(table.GetType(), "HelpCopy").Invoke(table, new object[] { true });
-            Assert.NotNull(FindField(table.GetType(), "_newTable").GetValue(table));
-            Assert.NotSame(table, FindField(d.GetType(), "_table").GetValue(d));
-        }
-
-        private static FieldInfo FindField(Type type, string name)
-        {
-            for (; type != null; type = type.BaseType)
-            {
-                FieldInfo field = type.GetField(name, Any | BindingFlags.DeclaredOnly);
-                if (field != null)
-                {
-                    return field;
-                }
-            }
-
-            throw new MissingFieldException(name);
-        }
-
-        private static MethodInfo FindMethod(Type type, string name)
-        {
-            for (; type != null; type = type.BaseType)
-            {
-                MethodInfo method = type.GetMethod(name, Any | BindingFlags.DeclaredOnly);
-                if (method != null)
-                {
-                    return method;
-                }
-            }
-
-            throw new MissingMethodException(name);
         }
 
         // Enumeration reads slots directly and resolves through a lookup only the slots that are
