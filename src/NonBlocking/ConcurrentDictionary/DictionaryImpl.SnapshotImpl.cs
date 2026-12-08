@@ -45,21 +45,37 @@ namespace NonBlocking
                 {
                     ref var nextEntry = ref entries[_idx++];
 
-                    // An insert writes the key before it CASes in a live value, so the value must be
-                    // read first: a copy of the whole entry can pair a new value with the key from
-                    // before the insert wrote it.
-                    object nextV = Volatile.Read(ref nextEntry.value);
-                    if (nextV != null)
+                    TKeyStore nextKstore = default;
+                    if (!typeof(TKeyStore).IsValueType)
                     {
-                        var nextKstore = nextEntry.key;
-                        if (nextKstore == null)
+                        // Sweeping retires the value before clearing a reference or boxed key.
+                        // A delayed writer can claim that cleared key field, but cannot make
+                        // the retired slot live again. Capture the key before reading the value.
+                        object key = Volatile.Read(ref Unsafe.As<TKeyStore, object>(ref nextEntry.key));
+                        if (key == null)
                         {
-                            // slot was deleted.
                             continue;
                         }
 
-                        _curKey = _table.keyFromEntry(nextKstore);
+                        nextKstore = Unsafe.As<object, TKeyStore>(ref key);
+                    }
 
+                    object nextV = Volatile.Read(ref nextEntry.value);
+                    if (nextV == null || nextV == TOMBSTONE)
+                    {
+                        continue;
+                    }
+
+                    if (typeof(TKeyStore).IsValueType)
+                    {
+                        // Inline integer keys are never swept. Read the value first so that
+                        // an insertion cannot pair a live value with an unwritten zero key.
+                        nextKstore = nextEntry.key;
+                    }
+
+                    _curKey = _table.keyFromEntry(nextKstore);
+                    if (nextV is Prime)
+                    {
                         // A copy writes TOMBPRIME over a slot with no value, which can be a slot an
                         // insert has claimed by its hash but not yet given a key. Its key then reads
                         // as the empty key: 0 for integer keys, which the lookup below would resolve
@@ -72,13 +88,16 @@ namespace NonBlocking
                             continue;
                         }
 
-                        object value = _table.TryGetValue(_curKey);
-                        if (value != null)
+                        // Resolve forwarding entries through the lookup; the key may have been removed.
+                        nextV = _table.TryGetValue(_curKey);
+                        if (nextV == null)
                         {
-                            _curValue = _table.FromObjectValue(value);
-                            return true;
+                            continue;
                         }
                     }
+
+                    _curValue = _table.FromObjectValue(nextV);
+                    return true;
                 }
 
                 _curKey = default;

@@ -4,6 +4,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Reflection;
 using System.Threading;
 using Xunit;
 
@@ -11,6 +12,216 @@ namespace NonBlockingTests
 {
     public class EnumerationTests
     {
+        [Fact]
+        public static void EnumerationSkipsKeyRemovedAfterCopy()
+        {
+            var d = new NonBlocking.ConcurrentDictionary<int, object>(1, 4);
+            var removedValue = new object();
+            var retainedValue = new object();
+            d[0] = removedValue;
+            d[1] = retainedValue;
+            d[2] = null;
+
+            // Capture the original table without visiting any of its keys.
+            using var enumerator = d.GetEnumerator();
+            var tableField = d.GetType().GetField("_table", BindingFlags.Instance | BindingFlags.NonPublic);
+            var oldTable = tableField.GetValue(d);
+            for (int i = 3; i < 128; i++)
+            {
+                d[i] = new object();
+            }
+
+            // A new enumerator completes any resize in progress.
+            using var current = d.GetEnumerator();
+            Assert.NotSame(oldTable, tableField.GetValue(d));
+            Assert.True(d.TryRemove(0, out object removed));
+            Assert.Same(removedValue, removed);
+            Assert.False(d.ContainsKey(0));
+
+            var seen = new Dictionary<int, object>();
+            while (enumerator.MoveNext())
+            {
+                var pair = enumerator.Current;
+                Assert.NotEqual(0, pair.Key);
+                seen.Add(pair.Key, pair.Value);
+            }
+
+            // The original enumerator may see additional keys inserted before the copy.
+            Assert.Same(retainedValue, seen[1]);
+            Assert.Null(seen[2]);
+            foreach (var pair in seen)
+            {
+                Assert.Same(d[pair.Key], pair.Value);
+            }
+        }
+
+        [Fact]
+        public static void EnumerationPreservesReferenceKeyValueAssociationDuringSweeping()
+            => CheckAssociationDuringSweeping("a", "b");
+
+        [Fact]
+        public static void EnumerationPreservesBoxedKeyValueAssociationDuringSweeping()
+            => CheckAssociationDuringSweeping(("a", 1), ("b", 2));
+
+        private static void CheckAssociationDuringSweeping<TKey>(TKey a, TKey b)
+        {
+            var d = new NonBlocking.ConcurrentDictionary<TKey, object>(new CollisionComparer<TKey>());
+            var valueA = new object();
+            var valueB = new object();
+            d[a] = valueA;
+            d[b] = valueB;
+
+            using var stop = new CancellationTokenSource();
+            using var start = new ManualResetEventSlim();
+            var writers = new[]
+            {
+                new Thread(() => Churn(a, valueA)),
+                new Thread(() => Churn(b, valueB)),
+            };
+
+            foreach (var writer in writers)
+            {
+                writer.Start();
+            }
+
+            int pairs = 0;
+            int enumerations = 0;
+            start.Set();
+            try
+            {
+                var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(2);
+                do
+                {
+                    foreach (var pair in d)
+                    {
+                        if (EqualityComparer<TKey>.Default.Equals(pair.Key, a))
+                        {
+                            Assert.Same(valueA, pair.Value);
+                        }
+                        else
+                        {
+                            Assert.Equal(b, pair.Key);
+                            Assert.Same(valueB, pair.Value);
+                        }
+
+                        pairs++;
+                    }
+
+                    // Encourage actual sweeping rather than relying on allocation pressure.
+                    if (++enumerations % 32 == 0)
+                    {
+                        GC.Collect();
+                    }
+                }
+                while (DateTime.UtcNow < deadline);
+            }
+            finally
+            {
+                stop.Cancel();
+                foreach (var writer in writers)
+                {
+                    writer.Join();
+                }
+            }
+
+            Assert.True(pairs > 0, "no live pairs were observed");
+
+            void Churn(TKey key, object value)
+            {
+                start.Wait();
+                while (!stop.IsCancellationRequested)
+                {
+                    d.TryRemove(key, out _);
+                    d.TryAdd(key, value);
+                }
+            }
+        }
+
+        private sealed class CollisionComparer<TKey> : IEqualityComparer<TKey>
+        {
+            public bool Equals(TKey x, TKey y) => EqualityComparer<TKey>.Default.Equals(x, y);
+
+            public int GetHashCode(TKey obj) => 1;
+        }
+
+        // Enumeration reads slots directly and resolves through a lookup only the slots that are
+        // being copied or swept. A key whose slot was already copied to a newer table must still
+        // be found there, so writers keep the table resizing while the enumerator runs: every
+        // stable key must appear exactly once in every enumeration, with its own value.
+        [Fact]
+        public static void EnumerationDuringResizeYieldsEveryStableKeyOnce()
+        {
+            const int StableKeys = 1_000;
+            var d = new NonBlocking.ConcurrentDictionary<string, string>();
+            for (int i = 0; i < StableKeys; i++)
+            {
+                d["stable-" + i] = "v-" + i;
+            }
+
+            using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            var writers = new Thread[Math.Max(2, Environment.ProcessorCount)];
+            for (int t = 0; t < writers.Length; t++)
+            {
+                int id = t;
+                writers[t] = new Thread(() =>
+                {
+                    // Unique keys added and removed again keep the table growing and copying.
+                    var window = new Queue<string>();
+                    for (long n = 0; !stop.IsCancellationRequested; n++)
+                    {
+                        var key = "churn-" + id + "-" + n;
+                        d.TryAdd(key, key);
+                        window.Enqueue(key);
+                        if (window.Count > 256)
+                        {
+                            d.TryRemove(window.Dequeue(), out _);
+                        }
+                    }
+                });
+                writers[t].Start();
+            }
+
+            int enumerations = 0;
+            string problem = null;
+            var seen = new HashSet<string>();
+            while (!stop.IsCancellationRequested && problem == null)
+            {
+                seen.Clear();
+                foreach (var kv in d)
+                {
+                    if (!kv.Key.StartsWith("stable-", StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    if (!seen.Add(kv.Key))
+                    {
+                        problem = $"{kv.Key} yielded twice in one enumeration";
+                    }
+                    else if (kv.Value != "v-" + kv.Key.Substring("stable-".Length))
+                    {
+                        problem = $"{kv.Key} enumerated with value {kv.Value}";
+                    }
+                }
+
+                if (problem == null && seen.Count != StableKeys)
+                {
+                    problem = $"enumeration {enumerations} yielded {seen.Count} of {StableKeys} stable keys";
+                }
+
+                enumerations++;
+            }
+
+            stop.Cancel();
+            foreach (var w in writers)
+            {
+                w.Join();
+            }
+
+            Assert.True(problem == null, problem);
+            Assert.True(enumerations > 0, "no enumeration completed");
+        }
+
         // Integer keys use 0 as the empty key, and a real key 0 is stored under a reserved hash. A
         // slot an insert has claimed but not yet given a key reads as key 0, so an enumerator that
         // resolves such a slot through a lookup yields the real key 0 a second time. Key 0 is in the
