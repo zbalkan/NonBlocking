@@ -45,54 +45,57 @@ namespace NonBlocking
                 {
                     ref var nextEntry = ref entries[_idx++];
 
-                    // An insert writes the key before it CASes in a live value, so the value must be
-                    // read first: a copy of the whole entry can pair a new value with the key from
-                    // before the insert wrote it.
-                    object nextV = Volatile.Read(ref nextEntry.value);
-                    if (nextV == null || nextV == TOMBSTONE)
+                    TKeyStore nextKstore;
+                    object nextV;
+                    if (typeof(TKeyStore).IsValueType)
                     {
-                        continue;
-                    }
+                        // Inline integer keys are never swept. Read the value first so that
+                        // an insertion cannot pair a live value with an unwritten zero key.
+                        nextV = Volatile.Read(ref nextEntry.value);
+                        if (nextV == null || nextV == TOMBSTONE)
+                        {
+                            continue;
+                        }
 
-                    var nextKstore = nextEntry.key;
-                    if (nextKstore == null)
+                        nextKstore = nextEntry.key;
+                    }
+                    else
                     {
-                        // slot was deleted.
-                        continue;
+                        // Sweeping retires the value before clearing a reference or boxed key.
+                        // A delayed writer can claim that cleared key field, but cannot make
+                        // the retired slot live again. Capture the key before reading the value.
+                        object key = Volatile.Read(ref Unsafe.As<TKeyStore, object>(ref nextEntry.key));
+                        if (key == null)
+                        {
+                            continue;
+                        }
+
+                        nextKstore = Unsafe.As<object, TKeyStore>(ref key);
+                        nextV = Volatile.Read(ref nextEntry.value);
+                        if (nextV == null || nextV == TOMBSTONE)
+                        {
+                            continue;
+                        }
                     }
 
                     _curKey = _table.keyFromEntry(nextKstore);
                     if (nextV is Prime)
                     {
-                        // A copy writes TOMBPRIME over a slot with no value, which can be a slot an
-                        // insert has claimed by its hash but not yet given a key. Its key then reads
-                        // as the empty key: 0 for integer keys, which the lookup below would resolve
-                        // to a real key 0 stored elsewhere. The hash is written before the key, so a
-                        // key that does not match the slot's hash was never written to this slot.
-                        if (nextV == TOMBPRIME && nextEntry.hash != _table.hash(_curKey))
-                        {
-                            continue;
-                        }
-
-                        _curKey = _table.keyFromEntry(nextKstore);
-
-                        // A copy writes TOMBPRIME over a slot with no value, which can be a slot an
-                        // insert has claimed by its hash but not yet given a key. Its key then reads
-                        // as the empty key: 0 for integer keys, which the lookup below would resolve
-                        // to a real key 0 stored elsewhere. The hash is written before the key, so a
-                        // key that does not match the slot's hash was never written to this slot.
+                        // For inline integer keys, distinguish an unwritten zero key from a
+                        // real zero key. For reference storage, a retired slot is not a
+                        // forwarding entry, even if a delayed writer has claimed its key.
                         if (nextV == TOMBPRIME &&
-                            typeof(TKeyStore).IsValueType &&   // only int/long/nint stores read an unwritten key as a valid key
-                            nextEntry.hash != _table.hash(_curKey))
+                            (typeof(TKeyStore).IsValueType
+                                ? nextEntry.hash != _table.hash(_curKey)
+                                : _table._newTable == null || nextEntry.hash == SPECIAL_HASH_BITS))
                         {
                             continue;
                         }
 
-                        object value = _table.TryGetValue(_curKey);
-                        if (value != null)
+                        nextV = _table.TryGetValue(_curKey);
+                        if (nextV == null)
                         {
-                            _curValue = _table.FromObjectValue(value);
-                            return true;
+                            continue;
                         }
                     }
 
