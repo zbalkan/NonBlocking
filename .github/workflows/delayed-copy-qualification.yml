@@ -1,0 +1,218 @@
+name: Delayed copy qualification
+on:
+  push:
+    branches: [test/delayed-copy-qualification]
+permissions:
+  contents: read
+env:
+  BASE: 582bf0da2dcac8b0caaad69b54c707f040c2d95c
+  CANDIDATE: 3ff3ef726e7b65443351e4d05aa9c6dabea094ce
+  DOTNET_CLI_TELEMETRY_OPTOUT: 'true'
+  DOTNET_NOLOGO: 'true'
+jobs:
+  regression:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, ubuntu-24.04-arm]
+        configuration: [Debug, Release]
+        revision: [base, candidate]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: "${{ matrix.revision == 'base' && env.BASE || env.CANDIDATE }}"
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            10.0.x
+            11.0.x
+      - name: Build both library targets
+        run: dotnet build src/NonBlocking/NonBlocking.csproj -c ${{ matrix.configuration }}
+      - name: Full test suite
+        run: dotnet test test/NonBlockingTests/NonBlockingTests.csproj -c ${{ matrix.configuration }} --logger "trx;LogFilePrefix=full" --results-directory results --logger "console;verbosity=normal"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: regression-${{ matrix.os }}-${{ matrix.configuration }}-${{ matrix.revision }}
+          path: results
+  schedules:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+        configuration: [Debug, Release]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE }}
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            10.0.x
+            11.0.x
+      - name: Build schedule tests once
+        run: dotnet test test/NonBlockingTests/NonBlockingTests.csproj -f net10.0 -c ${{ matrix.configuration }} --filter FullyQualifiedName~DelayedCopyTests --logger "trx;LogFileName=initial.trx" --results-directory results
+      - name: Repeat deterministic schedules 100 times
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import pathlib, subprocess, xml.etree.ElementTree as ET
+          from collections import Counter
+          for i in range(100):
+              name = f"repeat-{i:03}.trx"
+              cmd = ["dotnet", "test", "test/NonBlockingTests/NonBlockingTests.csproj", "-f", "net10.0", "-c", "${{ matrix.configuration }}", "--no-build", "--no-restore", "--filter", "FullyQualifiedName~DelayedCopyTests", "--logger", f"trx;LogFileName={name}", "--results-directory", "results"]
+              subprocess.run(cmd, check=True)
+              results = [n for n in ET.parse(pathlib.Path("results") / name).getroot().iter() if n.tag.endswith("}UnitTestResult")]
+              assert Counter(n.get("outcome") for n in results) == {"Passed": 8}, [(n.get("testName"), n.get("outcome")) for n in results]
+          print("800 deterministic schedule executions passed")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: schedules-${{ matrix.os }}-${{ matrix.configuration }}
+          path: results
+  mutation:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE }}
+          fetch-depth: 0
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            10.0.x
+            11.0.x
+      - name: Baseline and source-check ablations
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, subprocess, xml.etree.ElementTree as ET
+          from collections import Counter
+          p = next(pathlib.Path("src/NonBlocking/ConcurrentDictionary").glob("DictionaryImpl?3.cs"))
+          original = p.read_bytes()
+          guard = b"            if (!ReferenceEquals(Volatile.Read(ref sourceEntry.value), sourcePrime))\n            {\n                return false;\n            }\n"
+          if b"\r\n" in original:
+              guard = guard.replace(b"\n", b"\r\n")
+          assert original.count(guard) == 2
+          first = original.index(guard)
+          last = original.rindex(guard)
+          baseline = subprocess.check_output(["git", "show", os.environ["BASE"] + ":" + p.as_posix()])
+          variants = {
+              "baseline": baseline,
+              "early-only": original[:last] + original[last:].replace(guard, b"", 1),
+              "late-only": original[:first] + original[first:].replace(guard, b"", 1),
+              "fixed": original,
+          }
+          controls = ("DelayedCopyPreservesFreshReinsertion", "DelayedCopyIntoUnsweptTombstoneRemainsAbsent")
+          try:
+              for name, source in variants.items():
+                  p.write_bytes(source)
+                  cmd = ["dotnet", "test", "test/NonBlockingTests/NonBlockingTests.csproj", "-f", "net10.0", "-c", "Release", "--filter", "FullyQualifiedName~DelayedCopyTests", "--logger", "trx;LogFileName=" + name + ".trx", "--results-directory", "results"]
+                  rc = subprocess.run(cmd).returncode
+                  results = [n for n in ET.parse(pathlib.Path("results") / (name + ".trx")).getroot().iter() if n.tag.endswith("}UnitTestResult")]
+                  counts = Counter(n.get("outcome") for n in results)
+                  print(name, counts)
+                  assert len(results) == 8 and set(counts) <= {"Passed", "Failed"}, counts
+                  for node in results:
+                      case = node.get("testName", "")
+                      if any(control in case for control in controls):
+                          assert node.get("outcome") == "Passed", case
+                      if node.get("outcome") == "Failed":
+                          details = " ".join(node.itertext())
+                          print(case, details)
+                          assert "Assert.False() Failure" in details and "DelayedCopyTests.RunSchedule" in details, details
+                  assert (rc == 0) == (counts["Failed"] == 0), (rc, counts)
+                  if name == "baseline":
+                      assert counts["Failed"] == 6, counts
+                  if name == "early-only":
+                      assert counts["Failed"] >= 1, counts
+                  if name == "fixed":
+                      assert counts == {"Passed": 8}, counts
+                  # Late-only is diagnostic, not assumed incorrect.
+          finally:
+              p.write_bytes(original)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mutation-${{ matrix.os }}
+          path: results
+  stress-and-benchmark:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE }}
+          path: candidate
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BASE }}
+          path: baseline
+      - uses: actions/checkout@v4
+        with:
+          ref: 23a291846ecdc48154f7fa6c0fe5048568b75a92
+          path: harness
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Prepare identical benchmark harnesses
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import shutil
+          for variant in ("candidate", "baseline"):
+              shutil.copytree("harness/bench", variant + "/bench")
+              p = Path(variant + "/bench/NonBlocking.Bench/Scenarios.cs")
+              source = p.read_text()
+              old = "        var sample = Fill(impl, keys, null).Map;"
+              assert source.count(old) == 1
+              source = source.replace(old, "        long allocatedBefore = GC.GetAllocatedBytesForCurrentThread();\n" + old + "\n        long allocatedBytes = GC.GetAllocatedBytesForCurrentThread() - allocatedBefore;")
+              old = '        result.Extra["keys_per_table"] = keys.Length;'
+              assert source.count(old) == 1
+              p.write_text(source.replace(old, old + '\n        result.Extra["fill_allocated_bytes"] = allocatedBytes;'))
+          p = Path("candidate/bench/NonBlocking.Bench/SweptSlotChecks.cs")
+          s = p.read_text()
+          old = '            bool copied = (bool)copy.Invoke(table, new object[] { Key, "stale", hash })!;'
+          new = '''            object sourcePrime = Activator.CreateInstance(FindField(table.GetType(), "TOMBPRIME").GetValue(null)!.GetType(), new object[] { "stale" })!;
+                      Type entryType = copy.GetParameters()[3].ParameterType.GetElementType()!;
+                      object sourceEntry = Activator.CreateInstance(entryType)!;
+                      entryType.GetField("value", Any)!.SetValue(sourceEntry, sourcePrime);
+                      bool copied = (bool)copy.Invoke(table, new object[] { Key, "stale", hash, sourceEntry, sourcePrime })!;'''
+          assert s.count(old) == 1
+          p.write_text(s.replace(old, new))
+          PY
+          dotnet build candidate/bench/NonBlocking.Bench -c Release -o "$PWD/out/candidate"
+          dotnet build baseline/bench/NonBlocking.Bench -c Release -o "$PWD/out/baseline"
+      - name: Stress concurrent operations
+        shell: bash
+        run: |
+          dotnet out/candidate/NonBlocking.Bench.dll stress --seconds 120 --threads $(( $(nproc) * 2 ))
+      - name: Paired throughput, allocation and retained memory
+        if: success() || failure()
+        shell: bash
+        run: |
+          python3 harness/bench/run_bench.py --variant candidate=out/candidate/NonBlocking.Bench.dll --variant baseline=out/baseline/NonBlocking.Bench.dll --scenarios get-str,grow-str,churn-str,readd-str --threads 1,2,4 --trials 8 --duration-ms 1000 --size 100000 --out bench-results.jsonl --summary bench-summary.md
+          cat bench-summary.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: benchmark-${{ matrix.os }}
+          path: |
+            bench-results.jsonl
+            bench-summary.md
